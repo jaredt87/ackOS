@@ -22,7 +22,7 @@ func newRemoteProviderFixture(t *testing.T) (fileFixture, string) {
 		t.Fatalf("git init --bare: %v: %s", err, out)
 	}
 	remotePushGit(t, f.root, "remote", "add", "origin", remote)
-	remotePushGit(t, f.root, "push", "origin", "HEAD:"+string(testBranch))
+	remotePushGit(t, f.root, "push", "origin", string(testBranch)+":"+string(testBranch))
 	remotePushGitDir(t, remote, "symbolic-ref", "HEAD", string(testBranch))
 	return f, remote
 }
