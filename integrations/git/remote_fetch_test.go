@@ -37,12 +37,9 @@ func TestFetchRefReadsRemoteTipWithoutChangingLocalBranchOrWorktree(t *testing.T
 	if got != remoteTip {
 		t.Fatalf("fetched tip = %s, want remote tip %s", got, remoteTip)
 	}
-	localTip, err := repo.ReadRef(context.Background(), RefName("refs/heads/main"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	localTip := ObjectID(remotePushGit(t, work, "rev-parse", "HEAD"))
 	if localTip != before {
-		t.Fatalf("local branch tip = %s, want unchanged %s", localTip, before)
+		t.Fatalf("local HEAD = %s, want unchanged %s", localTip, before)
 	}
 	content, err := os.ReadFile(localPath)
 	if err != nil {
@@ -75,8 +72,8 @@ func TestFetchRefRejectsInvalidInputs(t *testing.T) {
 			}
 		})
 	}
-	if got, err := repo.ReadRef(context.Background(), RefName("refs/heads/main")); err != nil || got != before {
-		t.Fatalf("local branch changed after invalid fetches: tip=%s err=%v", got, err)
+	if got := ObjectID(remotePushGit(t, work, "rev-parse", "HEAD")); got != before {
+		t.Fatalf("local HEAD changed after invalid fetches: tip=%s want=%s", got, before)
 	}
 }
 
