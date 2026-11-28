@@ -61,6 +61,24 @@ func pathWithin(root, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ""
 }
 
+// remoteURL reads the operator-configured fetch or push URL for a named remote.
+func (r *Repository) remoteURL(ctx context.Context, remote string, push bool) (string, error) {
+	args := []string{"remote", "get-url"}
+	if push {
+		args = append(args, "--push")
+	}
+	args = append(args, remote)
+	out, err := r.exec(ctx, args, nil)
+	if err != nil {
+		return "", fmt.Errorf("git: resolve configured remote URL: %w", err)
+	}
+	url := strings.TrimSpace(string(out))
+	if url == "" || strings.ContainsAny(url, "\x00\r\n") {
+		return "", fmt.Errorf("git: configured remote URL is invalid")
+	}
+	return url, nil
+}
+
 func (r *Repository) exec(ctx context.Context, args []string, stdin []byte, env ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
