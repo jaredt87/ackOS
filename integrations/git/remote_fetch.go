@@ -32,6 +32,7 @@ func (r *Repository) FetchRef(ctx context.Context, remote string, ref RefName) (
 		"--no-tags",
 		"--no-write-fetch-head",
 		"--no-recurse-submodules",
+		"--refmap=",
 		"--",
 		remote,
 		refspec,
