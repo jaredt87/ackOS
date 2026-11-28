@@ -32,6 +32,13 @@ var ErrBranchAdvancedAfterExecution = errors.New("git branch advanced after exec
 type FileProvider struct {
 	repo *Repository
 
+	// A non-empty remote enables remote-backed observation, publication, and
+	// verification. Its fetch and push URLs are pinned at construction time.
+	remote         string
+	remoteIdentity string
+	allowedBranches map[RefName]struct{}
+	allowedPaths    map[string]struct{}
+
 	// These package-private seams allow deterministic boundary tests without
 	// adding a general Git-operation abstraction.
 	beforeWriteTree      func() error
@@ -47,6 +54,96 @@ func NewFileProvider(repo *Repository) (*FileProvider, error) {
 		return nil, fmt.Errorf("git: repository is required")
 	}
 	return &FileProvider{repo: repo}, nil
+}
+
+// NewRemoteFileProvider creates a provider whose remote name, allowed branches,
+// and exact target paths are selected by the operator. The remote's fetch and
+// push URLs are pinned so later local-config changes cannot redirect writes.
+func NewRemoteFileProvider(repo *Repository, remote string, branches []RefName, paths []string) (*FileProvider, error) {
+	provider, err := NewFileProvider(repo)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(remote) == "" || strings.ContainsAny(remote, "\x00\r\n") || strings.HasPrefix(remote, "-") {
+		return nil, fmt.Errorf("git: invalid configured remote name")
+	}
+	if len(branches) == 0 || len(paths) == 0 {
+		return nil, fmt.Errorf("git: remote provider requires branch and target-path allowlists")
+	}
+	provider.remote = remote
+	provider.allowedBranches = make(map[RefName]struct{}, len(branches))
+	for _, ref := range branches {
+		if err := validateBranchRef(ref); err != nil {
+			return nil, err
+		}
+		provider.allowedBranches[ref] = struct{}{}
+	}
+	provider.allowedPaths = make(map[string]struct{}, len(paths))
+	for _, targetPath := range paths {
+		if err := validateTreePath(targetPath); err != nil {
+			return nil, err
+		}
+		provider.allowedPaths[targetPath] = struct{}{}
+	}
+	identity, err := provider.configuredRemoteIdentity(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	provider.remoteIdentity = identity
+	return provider, nil
+}
+
+func (p *FileProvider) configuredRemoteIdentity(ctx context.Context) (string, error) {
+	if p.remote == "" {
+		return "", fmt.Errorf("git: remote is not configured")
+	}
+	fetchURL, err := p.repo.remoteURL(ctx, p.remote, false)
+	if err != nil {
+		return "", err
+	}
+	pushURL, err := p.repo.remoteURL(ctx, p.remote, true)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256([]byte(fetchURL + "\x00" + pushURL))
+	return hex.EncodeToString(digest[:]), nil
+}
+
+func (p *FileProvider) validateRemoteIdentity(ctx context.Context) error {
+	if p.remote == "" {
+		return nil
+	}
+	identity, err := p.configuredRemoteIdentity(ctx)
+	if err != nil {
+		return err
+	}
+	if identity != p.remoteIdentity {
+		return fmt.Errorf("git: configured remote identity changed after provider construction")
+	}
+	return nil
+}
+
+func (p *FileProvider) validateResourcePolicy(identity fileIdentity) error {
+	if p.remote == "" {
+		return nil
+	}
+	if _, ok := p.allowedBranches[identity.Ref]; !ok {
+		return fmt.Errorf("git: branch is not allowed by remote provider configuration")
+	}
+	if _, ok := p.allowedPaths[identity.Path]; !ok {
+		return fmt.Errorf("git: target path is not allowed by remote provider configuration")
+	}
+	return nil
+}
+
+func (p *FileProvider) currentTip(ctx context.Context, ref RefName) (ObjectID, error) {
+	if p.remote == "" {
+		return p.repo.ReadRef(ctx, ref)
+	}
+	if err := p.validateRemoteIdentity(ctx); err != nil {
+		return "", err
+	}
+	return p.repo.FetchRef(ctx, p.remote, ref)
 }
 
 // FileResourceID encodes the canonical repository root, full branch ref, and
@@ -91,7 +188,10 @@ func (p *FileProvider) Observe(ctx context.Context, req control.ObserveRequest) 
 	if err != nil {
 		return control.Observation{}, err
 	}
-	tip, err := p.repo.ReadRef(ctx, identity.Ref)
+	if err := p.validateResourcePolicy(identity); err != nil {
+		return control.Observation{}, err
+	}
+	tip, err := p.currentTip(ctx, identity.Ref)
 	if err != nil {
 		return control.Observation{}, err
 	}
@@ -126,6 +226,9 @@ func (p *FileProvider) Execute(ctx context.Context, req control.ExecuteRequest) 
 	if err != nil {
 		return control.Execution{}, err
 	}
+	if err := p.validateResourcePolicy(identity); err != nil {
+		return control.Execution{}, err
+	}
 	if req.Desired.ID != req.Target.ID || req.Before.Resource.ID != req.Target.ID {
 		return control.Execution{}, fmt.Errorf("git: target, desired, and authorized observation must identify the same file resource")
 	}
@@ -144,7 +247,7 @@ func (p *FileProvider) Execute(ctx context.Context, req control.ExecuteRequest) 
 	if err != nil {
 		return control.Execution{}, fmt.Errorf("git: invalid authorized tip: %w", err)
 	}
-	currentTip, err := p.repo.ReadRef(ctx, identity.Ref)
+	currentTip, err := p.currentTip(ctx, identity.Ref)
 	if err != nil {
 		return control.Execution{}, err
 	}
@@ -188,10 +291,11 @@ func (p *FileProvider) Execute(ctx context.Context, req control.ExecuteRequest) 
 		return control.Execution{}, err
 	}
 	evidence, err := json.Marshal(executionEvidence{
-		Schema:       "git-file-replace-v1",
-		ExecutionID:  req.ExecutionID,
-		BeforeTip:    string(beforeTip),
-		ResultCommit: string(newCommit),
+		Schema:         "git-file-replace-v1",
+		ExecutionID:    req.ExecutionID,
+		BeforeTip:      string(beforeTip),
+		ResultCommit:   string(newCommit),
+		RemoteIdentity: p.remoteIdentity,
 	})
 	if err != nil {
 		return control.Execution{}, fmt.Errorf("git: encode execution evidence before ref commit: %w", err)
@@ -201,13 +305,20 @@ func (p *FileProvider) Execute(ctx context.Context, req control.ExecuteRequest) 
 			return control.Execution{}, err
 		}
 	}
-	updateErr := p.repo.UpdateRef(ctx, identity.Ref, newCommit, beforeTip)
+	var updateErr error
+	if p.remote == "" {
+		updateErr = p.repo.UpdateRef(ctx, identity.Ref, newCommit, beforeTip)
+	} else if err := p.validateRemoteIdentity(ctx); err != nil {
+		updateErr = err
+	} else {
+		updateErr = p.repo.PushRefWithLease(ctx, p.remote, identity.Ref, newCommit, beforeTip)
+	}
 	if updateErr == nil && p.afterUpdateRef != nil {
 		updateErr = p.afterUpdateRef(ctx)
 	}
 	if updateErr != nil {
 		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refRecoveryTimeout)
-		current, readErr := p.repo.ReadRef(recoveryCtx, identity.Ref)
+		current, readErr := p.currentTip(recoveryCtx, identity.Ref)
 		cancel()
 		if readErr != nil {
 			return control.Execution{}, errors.Join(
@@ -237,6 +348,9 @@ func (p *FileProvider) Verify(ctx context.Context, req control.VerifyRequest) (c
 	if err != nil {
 		return control.Verification{}, err
 	}
+	if err := p.validateResourcePolicy(identity); err != nil {
+		return control.Verification{}, err
+	}
 	if req.Before.Resource.ID != req.Expected.ID {
 		return control.Verification{}, fmt.Errorf("git: before and expected resources differ")
 	}
@@ -248,14 +362,14 @@ func (p *FileProvider) Verify(ctx context.Context, req control.VerifyRequest) (c
 	if err != nil {
 		return control.Verification{}, err
 	}
-	if evidence.ExecutionID != req.ExecutionID || evidence.BeforeTip != string(beforeTip) {
+	if evidence.ExecutionID != req.ExecutionID || evidence.BeforeTip != string(beforeTip) || evidence.RemoteIdentity != p.remoteIdentity {
 		return control.Verification{}, fmt.Errorf("git: execution evidence does not match authorized execution")
 	}
 	resultCommitID := ObjectID(evidence.ResultCommit)
 	if err := p.repo.validateObject(resultCommitID); err != nil {
 		return control.Verification{}, fmt.Errorf("git: invalid result commit ID: %w", err)
 	}
-	currentTip, err := p.repo.ReadRef(ctx, identity.Ref)
+	currentTip, err := p.currentTip(ctx, identity.Ref)
 	if err != nil {
 		return control.Verification{}, err
 	}
@@ -320,7 +434,7 @@ func (p *FileProvider) Verify(ctx context.Context, req control.VerifyRequest) (c
 	if p.beforeFinalVerifyRef != nil {
 		p.beforeFinalVerifyRef()
 	}
-	currentTip, err = p.repo.ReadRef(ctx, identity.Ref)
+	currentTip, err = p.currentTip(ctx, identity.Ref)
 	if err != nil {
 		return control.Verification{}, err
 	}
@@ -469,10 +583,11 @@ func decodeFilePayload(payload []byte) (string, []byte, error) {
 }
 
 type executionEvidence struct {
-	Schema       string `json:"schema"`
-	ExecutionID  string `json:"execution_id"`
-	BeforeTip    string `json:"before_tip"`
-	ResultCommit string `json:"result_commit"`
+	Schema         string `json:"schema"`
+	ExecutionID    string `json:"execution_id"`
+	BeforeTip      string `json:"before_tip"`
+	ResultCommit   string `json:"result_commit"`
+	RemoteIdentity string `json:"remote_identity,omitempty"`
 }
 
 func decodeExecutionEvidence(evidence []byte) (executionEvidence, error) {
