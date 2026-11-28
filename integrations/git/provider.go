@@ -34,8 +34,8 @@ type FileProvider struct {
 
 	// A non-empty remote enables remote-backed observation, publication, and
 	// verification. Its fetch and push URLs are pinned at construction time.
-	remote         string
-	remoteIdentity string
+	remote          string
+	remoteIdentity  string
 	allowedBranches map[RefName]struct{}
 	allowedPaths    map[string]struct{}
 
