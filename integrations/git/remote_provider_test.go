@@ -54,7 +54,7 @@ func TestRemoteFileProviderControlPublishesAndVerifiesRemoteCommit(t *testing.T)
 		t.Fatal(err)
 	}
 	result, err := host.Control(context.Background(), "git", control.ControlRequest{
-		Target:  control.ResourceRef{ID: f.id},
+		Target:  control.ResourceRef{ID: f.id, Fingerprint: initial.Resource.Fingerprint},
 		Desired: control.ResourceRef{ID: f.id, Fingerprint: fingerprint},
 		Payload: payload,
 	})
