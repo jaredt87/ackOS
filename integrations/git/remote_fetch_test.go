@@ -54,7 +54,7 @@ func TestFetchRefReadsRemoteTipWithoutChangingLocalBranchOrWorktree(t *testing.T
 }
 
 func TestFetchRefRejectsInvalidInputs(t *testing.T) {
-	_, remote, repo, before := remotePushFixture(t)
+	work, remote, repo, before := remotePushFixture(t)
 	for _, tc := range []struct {
 		name   string
 		remote string
