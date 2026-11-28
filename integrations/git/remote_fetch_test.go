@@ -85,3 +85,22 @@ func TestFetchRefHonorsCanceledContext(t *testing.T) {
 		t.Fatal("FetchRef succeeded with a canceled context")
 	}
 }
+
+func TestFetchRefIgnoresConfiguredRemoteFetchMappings(t *testing.T) {
+	work, remote, repo, before := remotePushFixture(t)
+	remotePushGit(t, work, "remote", "add", "origin", remote)
+	remotePushGit(t, work, "config", "remote.origin.fetch", "+refs/heads/main:refs/heads/mirror")
+	remotePushGit(t, work, "update-ref", "refs/heads/mirror", string(before))
+
+	got, err := repo.FetchRef(context.Background(), "origin", RefName("refs/heads/main"))
+	if err != nil {
+		t.Fatalf("FetchRef: %v", err)
+	}
+	if got != before {
+		t.Fatalf("fetched tip = %s, want %s", got, before)
+	}
+	mirror := ObjectID(remotePushGit(t, work, "rev-parse", "refs/heads/mirror"))
+	if mirror != before {
+		t.Fatalf("configured fetch mapping changed local mirror branch: got %s, want %s", mirror, before)
+	}
+}
